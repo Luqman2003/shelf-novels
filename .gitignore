@@ -1,0 +1,9 @@
+# Your copy of the settings, including the password shared with
+# shelf-server.
+.env
+
+# Installed by npm in discover/.
+node_modules/
+
+*.epub
+.DS_Store
