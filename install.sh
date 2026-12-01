@@ -88,6 +88,22 @@ fi
 # The shim writes these; seed them so the first run has somewhere to
 # look rather than creating them at an awkward moment.
 mkdir -p "$SHELF_DATA/books"
+
+# Before the split, these sat beside the compose file rather than in
+# data/. The shim now reads them from data/ only, and a missing
+# sources.txt does not fail loudly — it falls back to searching all 221
+# plugins, so a three-minute search is the only symptom. A missing
+# library.txt is quieter still: the nightly sync simply updates
+# nothing. So carry them across rather than leaving someone to find
+# that out.
+STRANDED="$(dirname "$SHELF_DATA")"
+for f in sources.txt library.txt; do
+  if [ ! -f "$SHELF_DATA/$f" ] && [ -f "$STRANDED/$f" ]; then
+    cp "$STRANDED/$f" "$SHELF_DATA/$f"
+    say "Moved $f into $SHELF_DATA (it predates the repository split)."
+  fi
+done
+
 [ -f "$SHELF_DATA/library.txt" ] || cat > "$SHELF_DATA/library.txt" <<'TXT'
 # One novel per line, as `plugin:path` — but you should not need to
 # edit this by hand. Use the Discover tab in the app; it writes here.
