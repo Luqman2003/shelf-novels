@@ -111,10 +111,81 @@ function volumePrefix(title) {
 
 // ------------------------------------------------------------- split
 
+/// Elements that never close, so a stack must not wait for them.
+const VOID = new Set([
+  "area", "base", "br", "col", "embed", "hr", "img",
+  "input", "link", "meta", "param", "source", "track", "wbr",
+]);
+
+/// Which elements are open at each of `offsets` in `body`.
+///
+/// A cut lands wherever a heading does, and a heading is very often
+/// inside something: the generator this runs on wraps each chapter in
+/// a `<section>`. A slice taken between two headings therefore starts
+/// in the middle of one element and ends in the middle of another, so
+/// it has to be told what it is standing inside.
+///
+/// Returns, for each offset, the open tags in the order they were
+/// opened — the tags themselves, attributes and all, since reopening
+/// `<div class="x">` as a bare `<div>` would lose whatever made it
+/// worth keeping.
+function openAt(body, offsets) {
+  const wanted = [...new Set(offsets)].sort((a, b) => a - b);
+  const open = new Map();
+  const stack = [];
+  let next = 0;
+
+  // Recorded BEFORE the tag at that offset is applied, so an offset
+  // sitting exactly on a `<h2>` reports the heading's ancestors rather
+  // than the heading itself.
+  const record = (upTo) => {
+    while (next < wanted.length && wanted[next] <= upTo) {
+      open.set(wanted[next], stack.map((entry) => entry.tag));
+      next += 1;
+    }
+  };
+
+  const tags = /<(\/?)([a-zA-Z][a-zA-Z0-9]*)\b([^>]*)>/g;
+  let match;
+  while ((match = tags.exec(body))) {
+    record(match.index);
+    const [, slash, name, rest] = match;
+    const lower = name.toLowerCase();
+
+    if (slash) {
+      // Unwind to the matching open. A close with no open is markup
+      // this script did not write and cannot repair; dropping it is
+      // the only thing it can do.
+      for (let i = stack.length - 1; i >= 0; i -= 1) {
+        if (stack[i].name === lower) {
+          stack.length = i;
+          break;
+        }
+      }
+    } else if (!VOID.has(lower) && !/\/\s*$/.test(rest)) {
+      stack.push({ name: lower, tag: `<${name}${rest}>` });
+    }
+  }
+  record(body.length);
+  return open;
+}
+
+const closersFor = (tags) =>
+  [...tags].reverse()
+    .map((tag) => `</${tag.match(/^<([a-zA-Z][a-zA-Z0-9]*)/)[1]}>`)
+    .join("");
+
 /// Cuts one XHTML document into sections at `level` headings.
 ///
 /// Every section carries the original <head>, so the stylesheet links
 /// and the charset survive; only the body is divided.
+///
+/// Each slice is also closed off. An EPUB document is XML, not HTML:
+/// a reader parses it strictly, and one unclosed tag replaces the whole
+/// chapter with the parser's error page. Cutting between two headings
+/// inside a `<section>` left exactly that — a `<section>` opened and
+/// never closed, so `</body>` closed it instead and the reader refused
+/// the file.
 function sectionsOf(html, level) {
   const bodyOpen = html.match(/<body\b[^>]*>/i);
   if (!bodyOpen) return null;
@@ -133,11 +204,21 @@ function sectionsOf(html, level) {
   // heading, so anything before it — a cover image, an epigraph — stays
   // in the book instead of being silently dropped on the floor.
   const bounds = [0, ...cuts.slice(1), body.length];
+  const open = openAt(body, bounds);
 
-  return cuts.map((cut, i) => ({
-    title: headingText(body, cut),
-    html: head + body.slice(bounds[i], bounds[i + 1]) + tail,
-  }));
+  return cuts.map((cut, i) => {
+    const from = bounds[i];
+    const to = bounds[i + 1];
+    // Reopen what the slice is inside, so its own `</section>` has
+    // something to close; then close whatever it leaves open, which
+    // includes the tags just reopened.
+    const reopened = (open.get(from) ?? []).join("");
+    const closed = closersFor(open.get(to) ?? []);
+    return {
+      title: headingText(body, cut),
+      html: head + reopened + body.slice(from, to) + closed + tail,
+    };
+  });
 }
 
 // ----------------------------------------------------------- package
@@ -286,6 +367,107 @@ export function chapterize(buffer, options = {}) {
   return { buffer: Buffer.from(zipSync(ordered)), resources: splitCount, chapters: chapterCount };
 }
 
+// ------------------------------------------------------------ repair
+//
+// Books split before `sectionsOf` closed its slices. Their documents
+// each end with a tag left hanging, which an EPUB reader answers with
+// its XML parser's error page in place of the chapter — the book is
+// on the shelf, opens, and shows a wall of "mismatched tag" instead
+// of the prose.
+//
+// Re-splitting them is not possible: the volume they were cut from is
+// gone and each file is already one slice. But a slice that is only
+// missing its closing tags can be closed where it lies, which is all
+// this does. It touches nothing else about the book.
+
+/// `mimetype` first and stored, per OCF. fflate keeps insertion order,
+/// so rebuilding the object in the right order is enough.
+function ocfOrder(files) {
+  const ordered = {};
+  if (files["mimetype"]) ordered["mimetype"] = [files["mimetype"], { level: 0 }];
+  for (const [name, data] of Object.entries(files)) {
+    if (name !== "mimetype") ordered[name] = data;
+  }
+  return ordered;
+}
+
+/// What is unbalanced in a body, in both directions.
+///
+/// A slice cut out of the middle of a volume is wrong at both ends: it
+/// closes a `<section>` it never opened, and opens one it never
+/// closes. Fixing only the second leaves the first, and the reader
+/// refuses the file over either.
+function unbalanced(body) {
+  const orphans = [];
+  const stack = [];
+  const tags = /<(\/?)([a-zA-Z][a-zA-Z0-9]*)\b([^>]*)>/g;
+  let match;
+
+  while ((match = tags.exec(body))) {
+    const [, slash, name, rest] = match;
+    const lower = name.toLowerCase();
+
+    if (slash) {
+      let at = -1;
+      for (let i = stack.length - 1; i >= 0; i -= 1) {
+        if (stack[i].name === lower) { at = i; break; }
+      }
+      if (at < 0) orphans.push(lower);
+      else stack.length = at;
+    } else if (!VOID.has(lower) && !/\/\s*$/.test(rest)) {
+      stack.push({ name: lower, tag: `<${name}${rest}>` });
+    }
+  }
+  return { orphans, unclosed: stack.map((entry) => entry.tag) };
+}
+
+/// One document with its body balanced, or null if it was already.
+export function repairDocument(html) {
+  const bodyOpen = html.match(/<body\b[^>]*>/i);
+  if (!bodyOpen) return null;
+  const start = bodyOpen.index + bodyOpen[0].length;
+  const end = html.toLowerCase().lastIndexOf("</body>");
+  if (end < start) return null;
+
+  const body = html.slice(start, end);
+  const { orphans, unclosed } = unbalanced(body);
+  if (!orphans.length && !unclosed.length) return null;
+
+  // Opened in the reverse of the order they were closed, which is the
+  // nesting they must have had. Bare tags: whatever attributes the
+  // originals carried went with the volume this was cut from.
+  const reopened = [...orphans].reverse().map((name) => `<${name}>`).join("");
+
+  return html.slice(0, start) + reopened + body + closersFor(unclosed) + html.slice(end);
+}
+
+/// Closes every unclosed document in one EPUB. Null when there was
+/// nothing to close, so a caller can tell a book it left alone.
+export function repair(buffer) {
+  const files = unzipSync(new Uint8Array(buffer));
+  let fixed = 0;
+
+  for (const [path, data] of Object.entries(files)) {
+    if (!XHTML.test(path)) continue;
+    const repaired = repairDocument(strFromU8(data));
+    if (repaired) {
+      files[path] = strToU8(repaired);
+      fixed += 1;
+    }
+  }
+  if (!fixed) return null;
+  return { buffer: Buffer.from(zipSync(ocfOrder(files))), documents: fixed };
+}
+
+export async function repairFile(path) {
+  const result = repair(await readFile(path));
+  if (!result) return null;
+  const temp = `${path}.repairing`;
+  await writeFile(temp, result.buffer);
+  await rename(temp, path);
+  return result;
+}
+
 /// Rewrites one EPUB in place, via a temporary file so a crash cannot
 /// leave a half-written book where a readable one used to be.
 export async function chapterizeFile(path, options = {}) {
@@ -315,6 +497,11 @@ export async function chapterizeDir(dir, options = {}) {
         try {
           const result = await chapterizeFile(path, options);
           if (result) done.push({ path, ...result });
+          // Always, split or not: a book cut before slices were closed
+          // is already on the shelf and will never be cut again, so
+          // this is the only pass that reaches it.
+          const closed = await repairFile(path);
+          if (closed) done.push({ path, ...closed });
         } catch (error) {
           // One malformed book must not stop the rest of the shelf.
           console.error(`chapterize: ${basename(path)}: ${error.message}`);
