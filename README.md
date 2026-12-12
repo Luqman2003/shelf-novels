@@ -11,8 +11,8 @@ first.
 
 ## What it does
 
-- **Search** ~374 LNReader sources from the Discover tab in the app,
-  instead of editing a file over SSH.
+- **Search** ~374 LNReader sources, from a web page or from the
+  Discover tab in the app, instead of editing a file over SSH.
 - **Follow** a novel, and pull new chapters on a timer.
 - **Split volumes.** Some sources publish a whole volume as one
   "chapter", so the book arrives with one table-of-contents entry per
@@ -66,6 +66,15 @@ half-wired.
 
 **The password must match shelf-server's.** One origin, one secret.
 `install.sh` copies it for you.
+
+## The web page
+
+Open `<your origin>/discover/` in a browser and sign in with your Shelf
+login. You can search, add what you find and see what you follow.
+What you add is written to the library folder and shows up in the app.
+
+The page only answers itself: a request that another website started is
+refused, because your browser would send your login along with it.
 
 ## Pairing the app
 

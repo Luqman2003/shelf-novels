@@ -10,6 +10,7 @@
 // @lnreader/cli, exactly as sync.sh does, and writes exactly one file —
 // library.txt — which sync.sh already treats as the source of truth.
 //
+//   GET  /                                               -> the web page
 //   GET  /healthz
 //   GET  /plugins?lang=English
 //   POST /search   {q, lang?, plugins?[], all?, limit?}  -> {jobId}
@@ -31,6 +32,7 @@ import { basename } from "node:path";
 import QRCode from "qrcode";
 import { chapterizeDir } from "./chapterize.mjs";
 import { stampAll } from "./stamp.mjs";
+import { isForeign, sendPage } from "./page.mjs";
 
 const PORT = Number(process.env.DISCOVER_PORT || 3001);
 const HOST = process.env.DISCOVER_HOST || "127.0.0.1";
@@ -219,6 +221,18 @@ async function readLines(file) {
   }
 }
 
+/// What each line was labelled with, after its `#`, for the web page:
+/// a ref alone says little to a person.
+async function readTitles(file) {
+  const raw = await readFile(file, "utf8").catch(() => "");
+  const titles = {};
+  for (const line of raw.split("\n")) {
+    const [ref, ...label] = line.split("#");
+    if (ref.trim() && label.join("#").trim()) titles[ref.trim()] = label.join("#").trim();
+  }
+  return titles;
+}
+
 let pluginCache = { at: 0, byLang: new Map() };
 
 async function listPlugins(lang) {
@@ -352,13 +366,16 @@ async function runSearch(job, { q, lang, ids, limit }) {
 
 // -------------------------------------------------------------- follow
 
-async function runFollow(job, parsed) {
+async function runFollow(job, parsed, title) {
   const existing = await readLines(LIBRARY_FILE);
   if (existing.includes(parsed.ref)) {
     job.alreadyInLibrary = true;
     note(job, `already in library.txt: ${parsed.ref}`);
   } else {
-    await appendFile(LIBRARY_FILE, `${parsed.ref}\n`, "utf8");
+    // The title came from a website, so it may not end the line or start
+    // a label of its own.
+    const label = title.replace(/[\s#]+/g, " ").trim().slice(0, 200);
+    await appendFile(LIBRARY_FILE, `${parsed.ref}${label ? `  # ${label}` : ""}\n`, "utf8");
     note(job, `added to library.txt: ${parsed.ref}`);
   }
 
@@ -663,6 +680,9 @@ const server = createServer(async (req, res) => {
     return res.end();
   }
 
+  if (req.method === "GET" && pathname === "/") return sendPage(res, "novels");
+  if (isForeign(req, BASE_URL)) return send(res, 403, { error: "not from another website" });
+
   try {
     if (req.method === "GET" && pathname === "/plugins") {
       const lang = url.searchParams.get("lang") || "";
@@ -685,14 +705,14 @@ const server = createServer(async (req, res) => {
         return res.end(html);
     }
 
-    if (req.method === "GET" && pathname === "/sync") {
+    if ((req.method === "GET" || req.method === "POST") && pathname === "/sync") {
         // Kick a sync by hand; the page shows what the last one did.
         syncAll().catch(() => {});
         return send(res, 202, { started: true });
     }
 
     if (req.method === "GET" && pathname === "/library") {
-      return send(res, 200, { entries: await readLines(LIBRARY_FILE) });
+      return send(res, 200, { entries: await readLines(LIBRARY_FILE), titles: await readTitles(LIBRARY_FILE) });
     }
 
     if (req.method === "POST" && pathname === "/search") {
@@ -728,7 +748,7 @@ const server = createServer(async (req, res) => {
       if (!parsed) return send(res, 400, { error: "ref must be 'plugin:path' or an http(s) URL" });
 
       const job = newJob("follow", { ref: parsed.ref, files: [], partial: false, warning: null });
-      runFollow(job, parsed)
+      runFollow(job, parsed, String(body.title ?? ""))
         .then(() => {
           job.state = "done";
           job.finishedAt = Date.now();

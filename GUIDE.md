@@ -16,6 +16,7 @@ This is a guide for changing it. The README is for installing it.
 | File | Lines | What it is |
 | --- | --- | --- |
 | `discover/server.mjs` | ~765 | the shim: search, follow, job tracking, the `/discover` API |
+| `discover/page.html`, `page.mjs` | ~250, ~65 | the web page at `/discover/`, and the check that refuses requests other websites start |
 | `discover/chapterize.mjs` | ~355 | one scraped novel → one EPUB per volume |
 | `discover/stamp.mjs` | ~225 | writes the source ref into the package document |
 | `sync.sh` | ~140 | the nightly pull |
@@ -81,6 +82,21 @@ and a follow can be longer. The app polls and shows progress.
 `scope` comes back as `"shortlist"` or `"all"`, and the app compares it
 with what it asked for. That is the whole of the silent-fallback fix —
 the server was always honest, nobody was reading it.
+
+## The web page
+
+`page.html`, `page.mjs` and `page.test.mjs` are the same three files in
+shelf-manga. Both services speak the same routes, so one page drives
+both. Change it in one, copy it to the other.
+
+Every route but the page itself goes through `isForeign` first. A
+browser repeats a saved login on any request to this address, including
+ones another website starts, so without it a page you visit could follow
+a novel on your server. The app and `curl` send no browser headers and
+pass. Test it with `node --test page.test.mjs` in `discover/`.
+
+Following from the page also sends the title, saved after a `#` on the
+line in `library.txt`. Everything that reads the file ignores it.
 
 ## The source ref is the contract
 
