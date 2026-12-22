@@ -86,6 +86,16 @@ fi
 [ -n "${SHELF_DATA:-}" ] || die "SHELF_DATA is empty in .env. Point it at shelf-server's data folder."
 [ -d "$SHELF_DATA" ] || die "No such folder: $SHELF_DATA"
 
+# The server's address can change later, and covers and links built on the
+# old one stop loading. SHELF_DATA says which server this belongs to.
+server_env="$(dirname "$SHELF_DATA")/.env"
+base=$(read_var "$server_env" BASE_URL || true)
+if [ -n "$base" ] && [ "$base" != "${BASE_URL:-}" ]; then
+  sed "s|^BASE_URL=.*|BASE_URL=${base}|" .env > .env.new && cat .env.new > .env && rm .env.new
+  export BASE_URL="$base"
+  say "Changed the address to ${base}, matching shelf-server."
+fi
+
 # The shim writes these; seed them so the first run has somewhere to
 # look rather than creating them at an awkward moment.
 mkdir -p "$SHELF_DATA/books"
