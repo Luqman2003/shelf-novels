@@ -119,7 +119,7 @@ That network belongs to shelf-server — start it first, then run this."
 say "Building and starting…"
 "${COMPOSE[@]}" up -d --build
 
-say "Waiting for the shim…"
+say "Almost there…"
 for _ in $(seq 1 45); do
   if curl -fsS -o /dev/null -u "${ADMIN_USERNAME:-shelf}:${ADMIN_PASSWORD}" \
       "http://127.0.0.1:${DISCOVER_PORT:-3001}/healthz" 2>/dev/null; then
@@ -130,17 +130,16 @@ done
 
 printf '\n'
 if [ "${ok:-}" != 1 ]; then
-  warn "The shim did not answer in 90 seconds."
+  warn "shelf-novels did not start in 90 seconds."
   warn "Look at: ${COMPOSE[*]} logs"
   exit 1
 fi
 
 say "shelf-novels is running."
 printf '\n'
-printf '  Search from the Discover tab in the app.\n'
-printf '  New chapters are pulled every %s hours.\n' "${SYNC_INTERVAL_HOURS:-24}"
+printf '  Open this page and sign in with your Shelf Server login:\n\n'
+printf '      %s/discover/\n' "${BASE_URL:-http://127.0.0.1:${DISCOVER_PORT:-3001}}"
 printf '\n'
-printf '  Pair a phone by opening this page and pointing the Camera at\n'
-printf '  the code:\n\n'
-printf '      %s/discover/setup\n' "${BASE_URL:-http://127.0.0.1:${DISCOVER_PORT:-3001}}"
+printf '  Search for a novel and choose Add. It shows up in Shelf.\n'
+printf '  New chapters are fetched every %s hours.\n' "${SYNC_INTERVAL_HOURS:-24}"
 printf '\n'

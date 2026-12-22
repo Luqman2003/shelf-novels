@@ -9,6 +9,9 @@ It is an add-on, not a server of its own — the same relationship
 Install [shelf-server](https://github.com/Luqman2003/shelf-server)
 first.
 
+New to this? [The guide](https://luqman2003.github.io/shelf-server/novels)
+goes one step at a time.
+
 ## What it does
 
 - **Search** ~374 LNReader sources, from a web page or from the
