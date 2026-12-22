@@ -21,7 +21,7 @@ die()  { printf '\033[31m%s\033[0m\n' "$*" >&2; exit 1; }
 # --- requirements ------------------------------------------------------
 
 command -v docker >/dev/null 2>&1 || die \
-  "Docker is not installed. See https://docs.docker.com/engine/install/"
+  "Docker isn't installed yet. Follow https://luqman2003.github.io/shelf-server/setup first."
 
 if docker compose version >/dev/null 2>&1; then
   COMPOSE=(docker compose)
@@ -32,7 +32,8 @@ else
 fi
 
 docker info >/dev/null 2>&1 || die \
-  "Cannot talk to the Docker daemon. Is it running, and are you in the docker group?"
+  "Can't reach Docker. Check that it is running, then run this again.
+On Linux, also check that your user is in the docker group."
 
 # --- find shelf-server -------------------------------------------------
 
