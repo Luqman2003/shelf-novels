@@ -95,19 +95,24 @@ done < "$LIBRARY_FILE"
 
 echo "==> followed $added new novel(s)"
 
-# Fetch new chapters for everything and rebuild the EPUBs.
+# Fetch new chapters for every novel in library.txt and rebuild the EPUBs.
 #
 # No `--out` and no `--split`: `update` accepts neither, and passing
 # either makes it exit immediately with "unknown option". Each novel's
 # output directory is chosen by `follow` and stored in the CLI's own
 # library, so update already writes to the right place.
 #
-# This line used to be `update --all --out "$BOOKS_DIR" || update --all`
-# and the first half never ran -- the fallback did every sync this
-# server has ever done. Removing it looked like deleting a pointless
-# retry and in fact deleted the only call that worked.
-echo "==> update --all"
-lnreader "update --all" "${LNREADER[@]}" update --all
+# Not `--all` either: that goes by the CLI's own list, and brings back
+# novels taken off library.txt. See discover/followed.mjs.
+numbers=$("${LNREADER[@]}" list --json | node discover/followed.mjs "$LIBRARY_FILE")
+if [[ -n "$numbers" ]]; then
+  echo "==> update"
+  # Unquoted on purpose: one argument for each number.
+  # shellcheck disable=SC2086
+  lnreader "update" "${LNREADER[@]}" update $numbers
+else
+  echo "==> nothing to update"
+fi
 
 # Some sources publish a whole volume as one "chapter", which lands as a
 # single spine file holding twenty chapters and a table of contents with

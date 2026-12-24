@@ -46,6 +46,11 @@ says so when the shim reports it searched `all` after being asked for
 the shortlist. If you add another file of this kind, give it the same
 treatment: fall back loudly, or not at all.
 
+**The CLI keeps a list of its own**, in `library.db`, and `lnreader
+update --all` goes by that one. A novel taken off `library.txt` by hand is
+still on it, so the sync passes the CLI the numbers of the novels in
+`library.txt` instead. Don't change it back to `--all`.
+
 ## Start here: the safe changes
 
 ### The shortlist
@@ -144,7 +149,8 @@ title, which is the mistake the ref exists to avoid.
 discover/server.mjs     the API the app talks to; routes near the bottom
 discover/chapterize.mjs scraped chapters → EPUBs; volume splitting lives here
 discover/stamp.mjs      the source ref; the book-club contract
-sync.sh                 nightly: update --all, rebuild, stamp, write
+discover/followed.mjs   which of the CLI's novels library.txt still follows
+sync.sh                 the pull: update, rebuild, stamp, write
 $SHELF_DATA/library.txt what the sync follows   (silent if missing)
 $SHELF_DATA/sources.txt the search shortlist     (silent if missing)
 $SHELF_DATA/books/      where EPUBs land; OPDShelf serves it

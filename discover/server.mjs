@@ -36,6 +36,7 @@ import { basename } from "node:path";
 import { createInterface } from "node:readline";
 import QRCode from "qrcode";
 import { chapterizeDir } from "./chapterize.mjs";
+import { followedNumbers } from "./followed.mjs";
 import { readLibrary, stampAll } from "./stamp.mjs";
 import { isForeign, sendFont, sendPage } from "./page.mjs";
 
@@ -635,10 +636,25 @@ async function syncAll() {
         return;
     }
     const job = newJob("sync", { files: [], partial: false, warning: null });
-    note(job, "lnreader update --all");
+    const finish = (state, error = null) => {
+        job.state = state;
+        job.error = error;
+        job.finishedAt = Date.now();
+        console.log(`sync finished: ${job.state}`);
+    };
+    // Not `--all`, which goes by the CLI's own list and brings back
+    // novels taken off this one. See followed.mjs.
+    const refs = await readLines(LIBRARY_FILE);
+    if (!refs.length) return finish("done");
+    const numbers = followedNumbers(refs, await readLibrary({ bin: process.env.LNREADER_BIN }));
+    if (!numbers.length) return finish("error", "The novels you follow couldn’t be found in lnreader’s list.");
+    if (numbers.length < refs.length) {
+        console.error(`sync: ${refs.length - numbers.length} line(s) of library.txt are not in lnreader's list`);
+    }
+    note(job, `lnreader update ${numbers.join(" ")}`);
     // No `--out`: `update` refuses it and stops, which is how this once
     // failed every night. Each novel remembers its folder from `follow`.
-    const { code, out, err } = await run(["update", "--all"], {
+    const { code, out, err } = await run(["update", ...numbers], {
         timeoutMs: 6 * 60 * 60 * 1000,
         onLine: (line) => {
             const file = line.match(/Wrote\s+(.+\.epub)\s*(?:\(|$)/)?.[1];
@@ -651,11 +667,8 @@ async function syncAll() {
     const worked = code === 0 || job.files.length > 0;
     if (worked) await splitVolumes(job);
     job.partial = worked && code !== 0;
-    job.state = worked ? "done" : "error";
     const failure = (err + "\n" + out).split("\n").find((l) => /fail|error/i.test(l));
-    job.error = worked ? null : reason(failure ?? err);
-    job.finishedAt = Date.now();
-    console.log(`sync finished: ${job.state}`);
+    finish(worked ? "done" : "error", worked ? null : reason(failure ?? err));
 }
 
 if (SYNC_INTERVAL_HOURS > 0) {
