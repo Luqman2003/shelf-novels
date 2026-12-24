@@ -663,12 +663,16 @@ async function syncAll() {
         },
     });
     // As with a follow, a non-zero exit can only mean one chapter of one
-    // novel failed. Books that were written still need splitting.
-    const worked = code === 0 || job.files.length > 0;
+    // novel failed, or that one site is down. Books that were written
+    // still need splitting, and the other novels were still checked.
+    const said = err + "\n" + out;
+    const [, checked, failed] = said.match(/(\d+) checked: .*?(\d+) failed/) ?? [];
+    const worked = code === 0 || job.files.length > 0 || Number(failed) < Number(checked);
     if (worked) await splitVolumes(job);
     job.partial = worked && code !== 0;
-    const failure = (err + "\n" + out).split("\n").find((l) => /fail|error/i.test(l));
-    finish(worked ? "done" : "error", worked ? null : reason(failure ?? err));
+    // From the first failure on: its cause is in the lines after it.
+    const failure = said.slice(Math.max(0, said.search(/^.*(fail|error)/im)));
+    finish(worked ? "done" : "error", worked ? null : reason(failure));
 }
 
 if (SYNC_INTERVAL_HOURS > 0) {
