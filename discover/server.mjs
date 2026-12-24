@@ -160,6 +160,7 @@ function run(args, { timeoutMs = 120_000, onLine, onStart } = {}) {
 function normalize(s) {
   return String(s)
     .toLowerCase()
+    .replaceAll("×", "x")
     .replace(/[^a-z0-9]+/g, " ")
     .trim();
 }
@@ -342,11 +343,17 @@ async function resolvePlugins({ plugins, all, lang }) {
 
 /// Why a source did not answer, in words for a person.
 function reason(text) {
-  const line = String(text || "").trim().split("\n")[0];
+  // "cotereader.searchNovels failed: Failed to connect to the server.",
+  // with the actual cause buried in the lines after it.
+  const whole = String(text || "").trim();
+  const line = whole.split("\n")[0].replace(/^[\w-]+\.\w+ failed: /, "").replace(/\.$/, "");
+  if (/InvalidCertificate|certificate (has )?expired/i.test(whole)) {
+    return /expired/i.test(whole) ? "the site’s security certificate has expired" : "the site’s security certificate isn’t valid";
+  }
   if (!line || /time(d )?.?out|aborted/i.test(line)) return "it took too long";
   if (/cloudflare|captcha|\b403\b|NEEDS_AUTH/i.test(line)) return "the site blocked the request";
   if (/\b429\b|too many requests/i.test(line)) return "the site asked us to slow down";
-  if (/enotfound|econn|eai_again|fetch failed/i.test(line)) return "the site can’t be reached";
+  if (/enotfound|econn|eai_again|fetch failed|failed to connect/i.test(line)) return "the site can’t be reached";
   if (/\b5\d\d\b/.test(line)) return "the site is having trouble";
   return line.slice(0, 160);
 }
