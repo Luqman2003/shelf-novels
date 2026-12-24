@@ -151,6 +151,6 @@ printf '\n'
 printf '  Open this page and sign in with your Shelf Server login:\n\n'
 printf '      %s/discover/\n' "${BASE_URL:-http://127.0.0.1:${DISCOVER_PORT:-3001}}"
 printf '\n'
-printf '  Search for a novel and choose Add. It shows up in Shelf.\n'
+printf '  Search for a novel and press + to add it. It shows up in Shelf.\n'
 printf '  New chapters are fetched every %s hours.\n' "${SYNC_INTERVAL_HOURS:-24}"
 printf '\n'
