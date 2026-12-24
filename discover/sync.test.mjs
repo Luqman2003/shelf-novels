@@ -26,13 +26,14 @@ test("a line that is a web address finds its novel", () => {
 });
 
 /// Runs one update and gives back how it ended and what the CLI was asked.
-async function update({ library, list }) {
+async function update({ library, list, says = "", exit = 0 }) {
   const dir = await mkdtemp(join(tmpdir(), "shelf-sync-"));
   const bin = join(dir, "lnreader");
   await writeFile(bin, `#!${process.execPath}
 const args = process.argv.slice(2);
 require("node:fs").appendFileSync(${JSON.stringify(join(dir, "asked"))}, args.join(" ") + "\\n");
 if (args[0] === "list") console.log(${JSON.stringify(JSON.stringify(list))});
+if (args[0] === "update") { console.error(${JSON.stringify(says)}); process.exitCode = ${exit}; }
 `);
   await chmod(bin, 0o755);
   await writeFile(join(dir, "library.txt"), library);
@@ -74,6 +75,29 @@ test("following nothing updates nothing", async () => {
   const { job, updates } = await update({ library: "# none yet\n", list: LIST });
   assert.equal(job.state, "done", job.error);
   assert.deepEqual(updates, []);
+});
+
+// What lnreader 0.1.3 prints when a site's certificate has run out.
+const EXPIRED = `✖ Also kept: cotereader.parseNovel failed: Failed to connect to the server.
+Reason: hyper_util::client::legacy::Error(
+    Connect,
+    InvalidCertificate(ExpiredContext { not_after: UnixTime(1784959839) }),
+)
+`;
+const TWO = "atsumaru:uwl-\ncotereader:/novel/3275\n";
+
+test("one site being down doesn’t fail the update", async () => {
+  const says = `${EXPIRED}• 2 checked: 0 updated (0 new chapters), 1 up to date, 1 failed`;
+  const { job } = await update({ library: TWO, list: LIST, says, exit: 1 });
+  assert.equal(job.state, "done", job.error);
+  assert.equal(job.partial, true);
+});
+
+test("every site being down does, and says why", async () => {
+  const says = `${EXPIRED}• 2 checked: 0 updated (0 new chapters), 0 up to date, 2 failed`;
+  const { job } = await update({ library: TWO, list: LIST, says, exit: 1 });
+  assert.equal(job.state, "error");
+  assert.equal(job.error, "the site’s security certificate has expired");
 });
 
 test("a list that can’t be read is an error, not up to date", async () => {
