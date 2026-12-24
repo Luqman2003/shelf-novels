@@ -17,7 +17,11 @@
 //   GET  /search/:jobId                                  -> partial results
 //   POST /follow   {ref}                                 -> {jobId}
 //   GET  /jobs/:jobId
+//   GET  /jobs                          follows and syncs, newest first
+//   GET  /details?ref=
 //   GET  /library
+//   POST /unfollow {ref}                keeps the books
+//   GET  /sync
 //
 // Search is a job, not a request. A full English search is 221 plugins
 // and about three minutes; the shortlist in sources.txt is six and about
@@ -27,12 +31,13 @@
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { randomUUID, timingSafeEqual } from "node:crypto";
-import { appendFile, readFile } from "node:fs/promises";
+import { appendFile, readFile, writeFile } from "node:fs/promises";
 import { basename } from "node:path";
+import { createInterface } from "node:readline";
 import QRCode from "qrcode";
 import { chapterizeDir } from "./chapterize.mjs";
-import { stampAll } from "./stamp.mjs";
-import { isForeign, sendPage } from "./page.mjs";
+import { readLibrary, stampAll } from "./stamp.mjs";
+import { isForeign, sendFont, sendPage } from "./page.mjs";
 
 const PORT = Number(process.env.DISCOVER_PORT || 3001);
 const HOST = process.env.DISCOVER_HOST || "127.0.0.1";
@@ -108,7 +113,9 @@ function parseRef(ref) {
   return { kind: "plugin", ref: trimmed, novel: path, plugin };
 }
 
-function run(args, { timeoutMs = 120_000 } = {}) {
+/// `onLine` hears each line as the CLI prints it, for progress, and
+/// `onStart` is handed a way to stop it.
+function run(args, { timeoutMs = 120_000, onLine, onStart } = {}) {
   return new Promise((resolve) => {
     const [cmd, ...rest] = [...CLI, ...args];
     const child = spawn(cmd, rest, {
@@ -122,6 +129,12 @@ function run(args, { timeoutMs = 120_000 } = {}) {
     const timer = setTimeout(() => {
       if (!settled) child.kill("SIGKILL");
     }, timeoutMs);
+    onStart?.(() => child.kill("SIGTERM"));
+    if (onLine) {
+      for (const stream of [child.stdout, child.stderr]) {
+        createInterface({ input: stream }).on("line", (l) => l.trim() && onLine(l.trim()));
+      }
+    }
     child.stdout.on("data", (d) => {
       // A runaway source must not become a runaway process.
       if (out.length < 8e6) out += d;
@@ -147,6 +160,7 @@ function run(args, { timeoutMs = 120_000 } = {}) {
 function normalize(s) {
   return String(s)
     .toLowerCase()
+    .replaceAll("×", "x")
     .replace(/[^a-z0-9]+/g, " ")
     .trim();
 }
@@ -200,6 +214,20 @@ function note(job, line) {
   if (job.log.length > 400) job.log.shift();
 }
 
+/// What the CLI prints as it goes, kept as the job's log and read for
+/// how far along it is: "12/200 (6%) Chapter 12".
+function follow(job, line) {
+  note(job, line);
+  const step = line.match(/^(\d+)\/(\d+) \(\d+%\) (.*)$/);
+  // The same bar counts pages of a chapter list before the chapters.
+  if (!step || step[3] === "reading chapter list") return;
+  job.done = Number(step[1]);
+  job.total = Number(step[2]);
+}
+
+const runningJob = (type, ref) =>
+  [...jobs.values()].find((j) => j.type === type && j.state === "running" && (!ref || j.ref === ref));
+
 setInterval(() => {
   const cutoff = Date.now() - JOB_TTL_MS;
   for (const [id, job] of jobs) {
@@ -231,6 +259,15 @@ async function readTitles(file) {
     if (ref.trim() && label.join("#").trim()) titles[ref.trim()] = label.join("#").trim();
   }
   return titles;
+}
+
+/// Edits to library.txt take turns. Taking a line out reads the file and
+/// writes it back, and would undo a line added in between.
+let editing = Promise.resolve();
+function inTurn(edit) {
+  const mine = editing.then(edit);
+  editing = mine.catch(() => {});
+  return mine;
 }
 
 let pluginCache = { at: 0, byLang: new Map() };
@@ -304,30 +341,59 @@ async function resolvePlugins({ plugins, all, lang }) {
 
 // -------------------------------------------------------------- search
 
+/// Why a source did not answer, in words for a person.
+function reason(text) {
+  // "cotereader.searchNovels failed: Failed to connect to the server.",
+  // with the actual cause buried in the lines after it.
+  const whole = String(text || "").trim();
+  const line = whole.split("\n")[0].replace(/^[\w-]+\.\w+ failed: /, "").replace(/\.$/, "");
+  if (/InvalidCertificate|certificate (has )?expired/i.test(whole)) {
+    return /expired/i.test(whole) ? "the site’s security certificate has expired" : "the site’s security certificate isn’t valid";
+  }
+  if (!line || /time(d )?.?out|aborted/i.test(line)) return "it took too long";
+  if (/cloudflare|captcha|\b403\b|NEEDS_AUTH/i.test(line)) return "the site blocked the request";
+  if (/\b429\b|too many requests/i.test(line)) return "the site asked us to slow down";
+  if (/enotfound|econn|eai_again|fetch failed|failed to connect/i.test(line)) return "the site can’t be reached";
+  if (/\b5\d\d\b/.test(line)) return "the site is having trouble";
+  return line.slice(0, 160);
+}
+
 async function runSearch(job, { q, lang, ids, limit }) {
   job.total = ids.length;
   job.searched = 0;
   job.failed = 0;
   job.results = [];
 
+  // How each one is getting on, for the page.
+  job.sources = ids.map((id) => ({ id, name: id, state: "waiting", count: 0, error: null }));
+
   // Cached after the first call, so this costs nothing on the hot path.
   const names = await pluginNames(lang).catch(() => new Map());
+  for (const source of job.sources) source.name = names.get(source.id) || source.id;
+  // How many a search of everything would ask.
+  job.available = Math.max(names.size, ids.length);
 
-  const queue = [...ids];
+  const queue = [...job.sources];
   const worker = async () => {
     for (;;) {
-      const plugin = queue.shift();
-      if (!plugin) return;
+      const source = queue.shift();
+      if (!source) return;
+      const plugin = source.id;
+      source.state = "running";
       const args = ["search", q, "-p", plugin, "--limit", String(limit), "--json", "--no-interactive"];
       if (lang) args.push("--lang", lang);
-      const { out } = await run(args, { timeoutMs: 90_000 });
+      const { out, err } = await run(args, { timeoutMs: 90_000 });
 
       let entries = [];
       let failed = false;
+      let why = err;
       try {
         const parsed = JSON.parse(out);
         for (const block of Array.isArray(parsed) ? parsed : []) {
-          if (block.error) failed = true;
+          if (block.error) {
+            failed = true;
+            why = block.error?.message ?? block.error;
+          }
           for (const r of block.results || []) {
             if (!r?.name || !r?.path) continue;
             const id = block.plugin || plugin;
@@ -354,7 +420,12 @@ async function runSearch(job, { q, lang, ids, limit }) {
         job.results.sort((a, b) => b.score - a.score);
         if (job.results.length > 300) job.results.length = 300;
       }
-      if (failed) job.failed += 1;
+      source.state = failed ? "failed" : "done";
+      source.count = entries.length;
+      if (failed) {
+        source.error = reason(why);
+        job.failed += 1;
+      }
       job.searched += 1;
     }
   };
@@ -375,7 +446,7 @@ async function runFollow(job, parsed, title) {
     // The title came from a website, so it may not end the line or start
     // a label of its own.
     const label = title.replace(/[\s#]+/g, " ").trim().slice(0, 200);
-    await appendFile(LIBRARY_FILE, `${parsed.ref}${label ? `  # ${label}` : ""}\n`, "utf8");
+    await inTurn(() => appendFile(LIBRARY_FILE, `${parsed.ref}${label ? `  # ${label}` : ""}\n`, "utf8"));
     note(job, `added to library.txt: ${parsed.ref}`);
   }
 
@@ -390,13 +461,19 @@ async function runFollow(job, parsed, title) {
   if (SPLIT) args.push("--split", SPLIT);
 
   note(job, `lnreader follow ${parsed.novel}`);
+  if (job.stopped) return void (await forget(parsed));
   // Scraping a whole novel is slow and image-heavy; an hour is generous
   // rather than optimistic.
-  const { code, out, err } = await run(args, { timeoutMs: 60 * 60 * 1000 });
+  const { code, out, err } = await run(args, {
+    timeoutMs: 60 * 60 * 1000,
+    onLine: (line) => follow(job, line),
+    onStart: (stop) => { job.stop = stop; },
+  });
   const lines = (out + "\n" + err).split("\n");
-  for (const line of lines) {
-    const t = line.trim();
-    if (t) note(job, t);
+  if (job.stopped) {
+    await forget(parsed);
+    job.warning = "Stopped. What was already fetched stays on your server.";
+    return;
   }
 
   // lnreader exits non-zero if *any* chapter failed, even when it went on
@@ -442,6 +519,71 @@ async function runFollow(job, parsed, title) {
   );
 }
 
+/// Take a novel off both lists: ours, and the CLI's own, which is the
+/// one an update reads. Its books stay.
+async function forget(parsed) {
+  const removed = await inTurn(async () => {
+    const raw = await readFile(LIBRARY_FILE, "utf8").catch(() => "");
+    const lines = raw.split("\n");
+    const kept = lines.filter((l) => l.replace(/#.*$/, "").trim() !== parsed.ref);
+    if (kept.length === lines.length) return false;
+    await writeFile(LIBRARY_FILE, kept.join("\n"));
+    return true;
+  });
+
+  const args = ["unfollow", parsed.novel, "--no-input"];
+  if (parsed.plugin) args.push("-p", parsed.plugin);
+  await run(args, { timeoutMs: 60_000 });
+  return removed;
+}
+
+/// What somebody follows, as a page can show it. The CLI keeps the name
+/// and cover of everything it has fetched, so no site is asked.
+async function libraryItems() {
+  const refs = await readLines(LIBRARY_FILE);
+  if (!refs.length) return [];
+  const titles = await readTitles(LIBRARY_FILE);
+  const known = new Map(
+    (await readLibrary({ bin: process.env.LNREADER_BIN })).map((n) => [`${n.pluginId}:${n.path}`, n])
+  );
+  // Only if a search has already asked: the list takes seconds to read.
+  const names = new Map((pluginCache.byLang.get("English") ?? []).map((p) => [p.id, p.name]));
+  return refs.map((ref) => {
+    const novel = known.get(ref);
+    const plugin = parseRef(ref)?.plugin ?? null;
+    return {
+      ref,
+      title: novel?.name ?? titles[ref] ?? ref,
+      source: names.get(plugin) ?? plugin,
+      cover: novel?.cover ?? null,
+      // Chapters are inside the book here, not files to count.
+      chapters: null,
+      total: null,
+    };
+  });
+}
+
+/// One novel, read from its site, for deciding before adding it.
+async function describe(parsed) {
+  const args = ["info", parsed.novel, "--json", "--no-input"];
+  if (parsed.plugin) args.push("-p", parsed.plugin);
+  const { code, out, err } = await run(args, { timeoutMs: 60_000 });
+  let info = null;
+  try { info = JSON.parse(out); } catch { /* reported below */ }
+  if (code !== 0 || !info?.name) throw new Error(`Could not read that novel: ${reason(info?.error?.message ?? err)}.`);
+  return {
+    ref: parsed.ref,
+    title: info.name,
+    source: info.plugin?.name ?? parsed.plugin,
+    author: info.author || null,
+    status: info.status ? info.status.toLowerCase() : null,
+    summary: info.summary || null,
+    genres: (info.genres || "").split(",").map((g) => g.trim()).filter(Boolean),
+    cover: info.cover || null,
+    chapters: info.chapterCount ?? null,
+  };
+}
+
 // ------------------------------------------------------ chapter splitting
 
 /// Cuts volume-sized resources into one per chapter, in place.
@@ -480,8 +622,6 @@ async function splitVolumes(job) {
 
 // ---------------------------------------------------------- nightly sync
 
-let lastSync = null;
-
 /// Pull new chapters for everything in library.txt.
 ///
 /// This used to be a systemd timer, which meant the server could not be
@@ -490,27 +630,30 @@ let lastSync = null;
 async function syncAll() {
     // A sync and a follow both drive lnreader against the same library
     // file; running them together is asking for a corrupted read.
-    const busy = [...jobs.values()].some(
-        (j) => j.state === "running" && (j.type === "follow" || j.type === "sync")
-    );
-    if (busy) {
+    if (runningJob("follow") || runningJob("sync")) {
         console.log("sync skipped: a download is already running");
         return;
     }
     const job = newJob("sync", { files: [], partial: false, warning: null });
-    lastSync = job;
     note(job, "lnreader update --all");
-    const { code, out, err } = await run(
-        ["update", "--all", "--out", BOOKS_DIR],
-        { timeoutMs: 6 * 60 * 60 * 1000 }
-    );
-    for (const line of (out + "\n" + err).split("\n")) {
-        const t = line.trim();
-        if (t) note(job, t);
-    }
-    if (code === 0) await splitVolumes(job);
-    job.state = code === 0 ? "done" : "error";
-    job.error = code === 0 ? null : `lnreader update exited ${code}`;
+    // No `--out`: `update` refuses it and stops, which is how this once
+    // failed every night. Each novel remembers its folder from `follow`.
+    const { code, out, err } = await run(["update", "--all"], {
+        timeoutMs: 6 * 60 * 60 * 1000,
+        onLine: (line) => {
+            const file = line.match(/Wrote\s+(.+\.epub)\s*(?:\(|$)/)?.[1];
+            if (file) job.files.push(file);
+            follow(job, line);
+        },
+    });
+    // As with a follow, a non-zero exit can only mean one chapter of one
+    // novel failed. Books that were written still need splitting.
+    const worked = code === 0 || job.files.length > 0;
+    if (worked) await splitVolumes(job);
+    job.partial = worked && code !== 0;
+    job.state = worked ? "done" : "error";
+    const failure = (err + "\n" + out).split("\n").find((l) => /fail|error/i.test(l));
+    job.error = worked ? null : reason(failure ?? err);
     job.finishedAt = Date.now();
     console.log(`sync finished: ${job.state}`);
 }
@@ -644,12 +787,19 @@ function publicJob(job) {
       searched: job.searched,
       total: job.total,
       failed: job.failed,
+      available: job.available,
+      sources: job.sources,
       results: job.results,
     };
   }
   return {
     ...base,
-    ref: job.ref,
+    ref: job.ref ?? null,
+    title: job.title ?? null,
+    // Chapters fetched so far, of how many. Null until that is known.
+    done: job.done ?? null,
+    total: job.total ?? null,
+    startedAt: job.startedAt,
     alreadyInLibrary: !!job.alreadyInLibrary,
     // `partial` means the book is usable but incomplete: some chapters
     // failed and the next sync will retry them. The app should say so
@@ -681,6 +831,7 @@ const server = createServer(async (req, res) => {
   }
 
   if (req.method === "GET" && pathname === "/") return sendPage(res, "novels");
+  if (req.method === "GET" && pathname === "/Manrope.ttf") return sendFont(res);
   if (isForeign(req, BASE_URL)) return send(res, 403, { error: "not from another website" });
 
   try {
@@ -706,13 +857,52 @@ const server = createServer(async (req, res) => {
     }
 
     if ((req.method === "GET" || req.method === "POST") && pathname === "/sync") {
-        // Kick a sync by hand; the page shows what the last one did.
-        syncAll().catch(() => {});
-        return send(res, 202, { started: true });
+        // One is enough. A follow under way is not a sync, though, and
+        // saying it was would promise chapters nothing is looking for.
+        if (!runningJob("sync")) {
+            if (runningJob("follow")) {
+                return send(res, 409, { error: "A novel is still being fetched. Check again when it is done." });
+            }
+            syncAll().catch((e) => console.error("sync failed:", e));
+        }
+        return send(res, 202, { started: true, ...publicJob(runningJob("sync")) });
+    }
+
+    if (req.method === "GET" && pathname === "/jobs") {
+      const list = [...jobs.values()].filter((j) => j.type === "follow" || j.type === "sync");
+      // Asked for every second or two while something runs, so without
+      // the parts that can be hundreds of lines.
+      const jobsNow = list.reverse().map((j) => ({
+        ...publicJob(j), log: undefined, files: undefined, fetched: j.files?.length ?? 0,
+      }));
+      return send(res, 200, { jobs: jobsNow });
+    }
+
+    if (req.method === "GET" && pathname === "/details") {
+      const parsed = parseRef(url.searchParams.get("ref"));
+      if (!parsed) return send(res, 400, { error: "ref must be 'plugin:path' or an http(s) URL" });
+      return send(res, 200, await describe(parsed));
+    }
+
+    if (req.method === "POST" && pathname === "/unfollow") {
+      const parsed = parseRef(JSON.parse((await readBody(req)) || "{}").ref);
+      if (!parsed) return send(res, 400, { error: "ref must be 'plugin:path' or an http(s) URL" });
+      // The one fetching it tidies up after itself once it has stopped.
+      const running = runningJob("follow", parsed.ref);
+      if (running) {
+        running.stopped = true;
+        running.stop?.();
+        return send(res, 200, { ref: parsed.ref, removed: true });
+      }
+      return send(res, 200, { ref: parsed.ref, removed: await forget(parsed) });
     }
 
     if (req.method === "GET" && pathname === "/library") {
-      return send(res, 200, { entries: await readLines(LIBRARY_FILE), titles: await readTitles(LIBRARY_FILE) });
+      return send(res, 200, {
+        entries: await readLines(LIBRARY_FILE),
+        titles: await readTitles(LIBRARY_FILE),
+        items: await libraryItems(),
+      });
     }
 
     if (req.method === "POST" && pathname === "/search") {
@@ -728,7 +918,10 @@ const server = createServer(async (req, res) => {
       });
       if (!ids.length) return send(res, 503, { error: "no plugins available" });
 
-      const job = newJob("search", { query: q, scope, results: [], total: ids.length, searched: 0, failed: 0 });
+      const job = newJob("search", {
+        query: q, scope, results: [], total: ids.length, searched: 0, failed: 0,
+        available: ids.length, sources: [],
+      });
       runSearch(job, { q, lang, ids, limit })
         .then(() => {
           job.state = "done";
@@ -747,8 +940,13 @@ const server = createServer(async (req, res) => {
       const parsed = parseRef(body.ref);
       if (!parsed) return send(res, 400, { error: "ref must be 'plugin:path' or an http(s) URL" });
 
-      const job = newJob("follow", { ref: parsed.ref, files: [], partial: false, warning: null });
-      runFollow(job, parsed, String(body.title ?? ""))
+      // Adding twice joins the first: two would write the same book.
+      const running = runningJob("follow", parsed.ref);
+      if (running) return send(res, 202, publicJob(running));
+
+      const title = String(body.title ?? "");
+      const job = newJob("follow", { ref: parsed.ref, title: title || null, files: [], partial: false, warning: null });
+      runFollow(job, parsed, title)
         .then(() => {
           job.state = "done";
           job.finishedAt = Date.now();

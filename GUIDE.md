@@ -15,8 +15,9 @@ This is a guide for changing it. The README is for installing it.
 
 | File | Lines | What it is |
 | --- | --- | --- |
-| `discover/server.mjs` | ~765 | the shim: search, follow, job tracking, the `/discover` API |
-| `discover/page.html`, `page.mjs` | ~250, ~65 | the web page at `/discover/`, and the check that refuses requests other websites start |
+| `discover/server.mjs` | ~975 | the shim: search, follow, job tracking, the `/discover` API |
+| `discover/page.html`, `page.mjs` | ~1035, ~65 | the web page at `/discover/`, and the check that refuses requests other websites start |
+| `discover/Manrope.ttf`, `Manrope-OFL.txt` | | the typeface the page uses, and its licence |
 | `discover/chapterize.mjs` | ~355 | one scraped novel → one EPUB per volume |
 | `discover/stamp.mjs` | ~225 | writes the source ref into the package document |
 | `sync.sh` | ~140 | the nightly pull |
@@ -74,6 +75,9 @@ POST /search  {q, all?, plugins?, lang?}  → {jobId}
 GET  /search/<jobId>                      → {state, scope, searched, total, failed, results}
 POST /follow  {ref}                       → {jobId}
 GET  /follow/<jobId>                       → {state, files, partial}
+POST /unfollow {ref}                      → {removed}; the books stay
+GET  /details?ref=                        → {title, author, summary, chapters, …}
+GET  /jobs                                → every follow and sync, without logs
 ```
 
 Jobs rather than a blocking request, because a full search is minutes
@@ -85,8 +89,8 @@ the server was always honest, nobody was reading it.
 
 ## The web page
 
-`page.html`, `page.mjs` and `page.test.mjs` are the same three files in
-shelf-manga. Both services speak the same routes, so one page drives
+`page.html`, `page.mjs`, `page.test.mjs` and the two Manrope files are the
+same files in shelf-manga. Both services speak the same routes, so one page drives
 both. Change it in one, copy it to the other.
 
 Every route but the page itself goes through `isForeign` first. A

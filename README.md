@@ -73,8 +73,9 @@ half-wired.
 ## The web page
 
 Open `<your origin>/discover/` in a browser and sign in with your Shelf
-login. You can search, add what you find and see what you follow.
-What you add is written to the library folder and shows up in the app.
+login. Search, and press + on what you want. Adding carries on if you
+close the page. What you add is written to the library folder and shows
+up in the app; stopping leaves the books you already have.
 
 The page only answers itself: a request that another website started is
 refused, because your browser would send your login along with it.
